@@ -1,0 +1,75 @@
+# pr-agent: файл создан установщиком
+name: Агент
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths: ["tasks/**.md"]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Один запуск на PR за раз
+concurrency:
+  group: agent-${{ github.event.pull_request.number }}
+
+jobs:
+  agent:
+    # PR из чужих копий репозитория не запускаем
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Установить агента
+        run: npm install -g @anthropic-ai/claude-code@2.1.358
+
+      - name: Выполнить задачу
+        id: agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          BASE_REF: origin/${{ github.event.pull_request.base.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          REPORT_FILE: ${{ runner.temp }}/report.md
+        run: node .github/agent/run.mjs
+
+      - name: Сохранить изменения в PR
+        id: save
+        if: steps.agent.outputs.status == 'done'
+        run: |
+          git config user.name "pr-agent"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Агент не может менять собственные настройки
+          git add -A -- . ':!.github'
+          if git diff --cached --quiet; then
+            echo "Изменений нет"
+          else
+            git commit -m "Агент: задача выполнена"
+            git stash --include-untracked --quiet || true
+            git pull --rebase origin "$BRANCH"
+            git push origin "HEAD:$BRANCH"
+          fi
+
+      - name: Написать ответ в PR
+        if: always() && steps.agent.outputs.status != 'skip'
+        env:
+          SAVE_RESULT: ${{ steps.save.outcome }}
+        run: |
+          REPORT="$RUNNER_TEMP/report.md"
+          if [ "$SAVE_RESULT" = "failure" ] || [ ! -s "$REPORT" ]; then
+            echo "❌ Что-то сломалось, изменения не сохранены. Покажите эту страницу владельцу репозитория." > "$REPORT"
+          fi
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$REPORT"
